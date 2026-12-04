@@ -47,7 +47,6 @@ except ZoneInfoNotFoundError:
 BASE_SCHEDULE_URL = "https://www.istu.edu/raspisanie/"
 SEARCH_URL = "https://www.istu.edu/raspisanie/poisk"
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID") or "1307617601")
-USER_IDS_FILE = Path(__file__).with_name("telegram_ids.txt")
 
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 1.0
@@ -479,7 +478,7 @@ class ScheduleClient:
         last_exc = None
         for attempt in range(MAX_RETRIES):
             try:
-                headers = {"User-Agent": "ISTU-Bot/2.3", "Connection": "close"}
+                headers = {"User-Agent": "ISTU-Bot/2.3"}
                 if data:
                     async with self._session.post(url, data=data, headers=headers, timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as resp:
                         if resp.status >= 500:
@@ -667,52 +666,51 @@ class ScheduleClient:
         return teachers
 
 # ==================== DATABASE EXTENSIONS ====================
+async def _table_exists(db: Database, table_name: str) -> bool:
+    row = await db.fetchone(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = DATABASE() AND table_name = %s",
+        (table_name,),
+    )
+    return row is not None
+
+
 async def init_registered_users_table(db: Database):
-    await db.execute("""
-        CREATE TABLE IF NOT EXISTS registered_users (
-            user_id BIGINT PRIMARY KEY,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """)
+    if not await _table_exists(db, "registered_users"):
+        await db.execute("""
+            CREATE TABLE registered_users (
+                user_id BIGINT PRIMARY KEY,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """)
 
 async def register_user(db: Database, user_id: int):
     try:
-        await db.execute("INSERT IGNORE INTO registered_users (user_id) VALUES (%s)", (user_id,))
+        await db.execute("""
+            INSERT INTO registered_users (user_id)
+            VALUES (%s)
+            ON DUPLICATE KEY UPDATE user_id = user_id
+        """, (user_id,))
     except Exception:
         logging.exception(f"Failed to register user {user_id}")
 
-async def import_users_from_file(db: Database, filepath: Path):
-    if not filepath.exists():
-        logging.warning(f"User IDs file not found: {filepath}")
-        return
-    count = 0
-    errors = 0
-    with open(filepath, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line: continue
-            try:
-                uid = int(line)
-                await db.execute("INSERT IGNORE INTO registered_users (user_id) VALUES (%s)", (uid,))
-                count += 1
-            except Exception:
-                errors += 1
-    logging.info(f"Imported {count} user IDs from file ({errors} errors)")
-
 async def init_broadcast_test_table(db: Database):
-    await db.execute("""
-        CREATE TABLE IF NOT EXISTS broadcast_test_users (
-            user_id BIGINT PRIMARY KEY,
-            label VARCHAR(100) NULL,
-            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """)
-    await db.execute("""
-        CREATE TABLE IF NOT EXISTS bot_config (
-            config_key VARCHAR(50) PRIMARY KEY,
-            config_value VARCHAR(255) NOT NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """)
+    if not await _table_exists(db, "broadcast_test_users"):
+        await db.execute("""
+            CREATE TABLE broadcast_test_users (
+                user_id BIGINT PRIMARY KEY,
+                label VARCHAR(100) NULL,
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """)
+
+    if not await _table_exists(db, "bot_config"):
+        await db.execute("""
+            CREATE TABLE bot_config (
+                config_key VARCHAR(50) PRIMARY KEY,
+                config_value VARCHAR(255) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """)
 
 async def get_test_mode(db: Database) -> bool:
     row = await db.fetchone("SELECT config_value FROM bot_config WHERE config_key = 'test_mode'")
@@ -720,8 +718,9 @@ async def get_test_mode(db: Database) -> bool:
 
 async def set_test_mode(db: Database, enabled: bool):
     await db.execute("""
-        INSERT INTO bot_config (config_key, config_value) VALUES ('test_mode', %s)
-        ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)
+        INSERT INTO bot_config (config_key, config_value)
+        VALUES ('test_mode', %s) AS incoming
+        ON DUPLICATE KEY UPDATE config_value = incoming.config_value
     """, ("1" if enabled else "0",))
 
 async def get_test_users(db: Database) -> list:
@@ -730,8 +729,9 @@ async def get_test_users(db: Database) -> list:
 
 async def add_test_user(db: Database, user_id: int, label: Optional[str] = None):
     await db.execute("""
-        INSERT INTO broadcast_test_users (user_id, label) VALUES (%s, %s)
-        ON DUPLICATE KEY UPDATE label = VALUES(label)
+        INSERT INTO broadcast_test_users (user_id, label)
+        VALUES (%s, %s) AS incoming
+        ON DUPLICATE KEY UPDATE label = incoming.label
     """, (user_id, label))
 
 async def remove_test_user(db: Database, user_id: int):
@@ -1658,7 +1658,6 @@ async def main():
     await store.initialize()
     await init_registered_users_table(db)
     await init_broadcast_test_table(db)
-    await import_users_from_file(db, USER_IDS_FILE)
     fsm_storage = MySQLStorage(db)
     await fsm_storage.initialize()
 
